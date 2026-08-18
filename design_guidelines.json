@@ -1,0 +1,118 @@
+{
+  "design_system": {
+    "core_philosophy": "Fusion of Swiss Editorial Typography (Clarity/Trust), Tactical Athletic Dashboards (Data Precision), and Brutalist E-Commerce structure (Conversion).",
+    "theme_strategy": "Hybrid Theme: Storefront MUST be Light Mode to establish retail trust. Admin BI Dashboard MUST be Dark Mode (Performance Pro archetype) for focus and prolonged data analysis."
+  },
+  "typography": {
+    "headings": {
+      "family": "Outfit, sans-serif",
+      "weights": ["600", "700", "800"],
+      "rules": "NEVER use Inter, Roboto, or generic sans for headings. Use tracking-tight for all headings > 32px. Do NOT default to centered headings."
+    },
+    "body": {
+      "family": "IBM Plex Sans, sans-serif",
+      "weights": ["400", "500"],
+      "rules": "tracking-normal, leading-relaxed. Left-align dense text blocks."
+    },
+    "labels_and_microcopy": {
+      "rules": "Uppercase, tracking-[0.2em], text-xs. Used for SKUs, categories, and Opportunity Score metrics."
+    },
+    "scale": {
+      "h1": "text-4xl sm:text-5xl lg:text-6xl",
+      "h2": "text-2xl sm:text-3xl lg:text-4xl",
+      "h3": "text-xl sm:text-2xl",
+      "h4": "text-lg sm:text-xl",
+      "body": "text-base",
+      "small": "text-sm"
+    }
+  },
+  "colors": {
+    "storefront_light_mode": {
+      "background": "#FFFFFF",
+      "surface_subtle": "#F4F4F5",
+      "text_primary": "#0A0A0A",
+      "text_secondary": "#52525B",
+      "brand_primary": "#002FA7",
+      "accent_alert": "#FF3B30",
+      "accent_success": "#34C759",
+      "border": "#E4E4E7"
+    },
+    "admin_dark_mode": {
+      "background": "#09090B",
+      "surface": "#121214",
+      "text_primary": "#FFFFFF",
+      "text_secondary": "#A1A1AA",
+      "brand_primary": "#0055FF",
+      "border": "rgba(255,255,255,0.1)",
+      "opportunity_buy": "#10B981",
+      "opportunity_test": "#F59E0B",
+      "opportunity_watch": "#3B82F6",
+      "opportunity_reject": "#EF4444"
+    },
+    "rules": "No full-screen gradients. Texture/noise over gloss. FORBIDDEN DASHBOARD COLOR: #1B93A4 (Teal)."
+  },
+  "visual_enhancers": {
+    "storefront_style": "Grid Borders ('Technical Look'). Expose the skeleton. border-collapse layouts for product grids with 1px borders dividing items. No floaty drop-shadows on products.",
+    "admin_style": "Flat Solid surfaces with sharp 1px borders. No glassmorphism on dashboards (prevents visual refraction of critical BI data).",
+    "badges": "Sharp, high-contrast rectangles. E.g., Opportunity Score BADGE must look like an athletic/tactical indicator (Neon text on deep dark background)."
+  },
+  "layouts": {
+    "storefront_homepage": "Bento 'Tetris' Grid for category discovery (grid-cols-1 md:grid-cols-12, wide gap-8). Asymmetrical hero sections.",
+    "storefront_pdp": "2-Column Desktop layout. Product gallery on left (sticky), scrolling info on right. Sticky Add-to-Cart on mobile.",
+    "admin_dashboard": "High Density Grid (grid-cols-1 md:grid-cols-4, tight gap-4). Every pixel utilized.",
+    "spacing": "Generous Spacing System: Tailwind scale p-4 to p-12. Containers with borders MUST have internal padding."
+  },
+  "components_strategy": {
+    "storefront_components": "Pure HTML/Tailwind for layouts and product cards. Shadcn for interactive logic (Sheet for Cart, Accordion for FAQs).",
+    "admin_components": "Strictly Shadcn UI (DataTables, Cards). Use Recharts for BI analytics (Revenue, AOV).",
+    "product_filters": "Faceted selections MUST be inline. Do not hide variants behind dropdowns.",
+    "checkout": "Accordion-style multi-step checkout. Guest checkout prominent above login. Real-time inline field validation."
+  },
+  "motion": {
+    "interactions": "Hover states on all interactive elements (e.g., text color changes, 1px border shifts).",
+    "animations": "Subtle product image scale (1.02) on hover. Staggered grid entrances.",
+    "rules": "Respect prefers-reduced-motion. NEVER use 'transition: all'."
+  },
+  "accessibility": {
+    "contrast": "Text below 18px requires 4.5:1 ratio. Overlaid text on hero images MUST have bg-black/40 overlay or text-shadow.",
+    "focus": "Clear focus:ring-2 focus:ring-brand_primary on all inputs."
+  },
+  "media": {
+    "image_rules": "Images must not exceed 80vh on mobile. Do not use placeholder URLs.",
+    "image_urls": {
+      "hero_tech_lifestyle": {
+        "url": "https://images.unsplash.com/photo-1628911771814-5d61388efbf7?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2Njl8MHwxfHNlYXJjaHwzfHxzbWFydHBob25lJTIwYWNjZXNzb3JpZXMlMjBmbGF0bGF5fGVufDB8fHx8MTc4NzAwMzQxOXww&ixlib=rb-4.1.0&q=85",
+        "description": "Tech accessories and headphones flatlay. Use as primary storefront hero background."
+      },
+      "category_computing": {
+        "url": "https://images.pexels.com/photos/13801534/pexels-photo-13801534.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Professional using laptop. Use for laptops/computing category headers."
+      },
+      "category_mobile": {
+        "url": "https://images.unsplash.com/photo-1573739022854-abceaeb585dc?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2Njl8MHwxfHNlYXJjaHwxfHxzbWFydHBob25lJTIwYWNjZXNzb3JpZXMlMjBmbGF0bGF5fGVufDB8fHx8MTc4NzAwMzQxOXww&ixlib=rb-4.1.0&q=85",
+        "description": "Smartphones and chargers. Use for mobile accessories and power banks."
+      },
+      "brands_intel": {
+        "url": "https://images.unsplash.com/photo-1781643905934-ac1fabf0a3e1?crop=entropy&cs=srgb&fm=jpg&ixid=M3w8NjA2MDV8MHwxfHNlYXJjaHwxfHx0ZWNoJTIwYnJhbmQlMjBsb2dvJTIwYWJzdHJhY3R8ZW58MHx8fHwxNzg3MDAzNDE5fDA&ixlib=rb-4.1.0&q=85",
+        "description": "Intel brand abstract logo. Use in 'Brands We Carry' or partner section."
+      }
+    }
+  },
+  "instructions_to_main_agent": [
+    "Install required dependencies: `yarn add @phosphor-icons/react recharts sonner`.",
+    "Implement theme provider to handle Light (Storefront) and Dark (Admin) mode switching or force paths.",
+    "Use standard `.js` files for React components, NOT `.tsx`.",
+    "All interactive elements and key information (prices, buttons) MUST include a `data-testid` attribute (e.g., data-testid='checkout-btn').",
+    "For the 'Product Opportunity Score' (0-100) on the BI dashboard, create a high-contrast visual gauge using Recharts or a custom SVG circle, accompanied by the BUY/TEST/WATCH/REJECT decision badge."
+  ],
+  "universal_guidelines_for_main_agent": [
+    "You tend to converge toward generic 'AI slop' aesthetics. AVOID THIS by prioritizing asymmetrical grids and sharp, structural borders.",
+    "NEVER use dark colors as gradients. Use solid colors.",
+    "Do NOT center-align the main app container (.App { text-align: center; } is banned).",
+    "Use modern pill-shaped or sharp rectangular buttons, matching the structural Swiss tech vibe.",
+    "NEVER use emojis for UI icons. Only use the @phosphor-icons/react library.",
+    "ALWAYS use 'sonner' for toasts (located in /app/frontend/src/components/ui/sonner.js or install if missing).",
+    "Do NOT use completely transparent backgrounds for elements placed over content (like headers, dropdowns). Always use a solid color or backdrop-blur-xl with a background tint.",
+    "Make sure all components built use standard Shadcn patterns but override their rounding to be sharper (e.g., rounded-none or rounded-sm) to fit the technical e-commerce aesthetic."
+  ]
+}

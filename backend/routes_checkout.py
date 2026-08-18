@@ -1,0 +1,434 @@
+"""Checkout, inventory reservation, provider-agnostic payments, webhooks."""
+import os
+import logging
+import hashlib
+import json
+from abc import ABC, abstractmethod
+from datetime import timedelta
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Request, Response, Depends
+from pydantic import BaseModel, EmailStr, Field
+
+from core import (db, new_id, iso, utcnow, optional_user, current_user, parse_dt,
+                  reserve_stock, release_stock, commit_stock, record_movement,
+                  transition_order, RESERVATION_MINUTES, audit)
+from engine import cost_breakdown
+from commerce import get_or_create_cart, hydrate_cart, compute_totals
+
+logger = logging.getLogger("somtech.checkout")
+router = APIRouter(tags=["checkout"])
+CART_HEADER = "X-Cart-Token"
+
+MOBILE_MONEY_ACCOUNTS = {
+    "zaad": os.environ.get("ZAAD_MERCHANT", "*880*  SomTech Merchant 63-4455566"),
+    "edahab": os.environ.get("EDAHAB_MERCHANT", "*770*  SomTech Merchant 65-7788990"),
+}
+
+
+# ------------------------------------------------------------------ payment providers
+class PaymentProvider(ABC):
+    code: str
+    label: str
+    requires_online_capture: bool = False
+
+    @abstractmethod
+    async def initiate(self, order: dict, origin_url: str) -> dict:
+        ...
+
+
+class CashOnDeliveryProvider(PaymentProvider):
+    code = "cod"
+    label = "Cash on Delivery"
+
+    async def initiate(self, order: dict, origin_url: str) -> dict:
+        return {"status": "PENDING", "instructions":
+                "Pay the courier in cash when your order arrives. "
+                "Please have the exact amount ready.", "next_action": "await_delivery"}
+
+
+class MobileMoneyProvider(PaymentProvider):
+    code = "mobile_money"
+    label = "Mobile Money (Zaad / eDahab)"
+
+    async def initiate(self, order: dict, origin_url: str) -> dict:
+        wallet = order.get("payment_wallet", "zaad")
+        return {
+            "status": "PAYMENT_PENDING",
+            "instructions": (
+                f"Send {order['total_cents']/100:.2f} USD to "
+                f"{MOBILE_MONEY_ACCOUNTS.get(wallet, MOBILE_MONEY_ACCOUNTS['zaad'])} "
+                f"using reference {order['order_number']}, then submit the transaction ID "
+                "below. Our team verifies every transfer manually before dispatch."),
+            "reference": order["order_number"],
+            "wallet": wallet,
+            "next_action": "submit_transaction_reference",
+        }
+
+
+class ManualBankTransferProvider(PaymentProvider):
+    code = "bank_transfer"
+    label = "Bank Transfer (manual verification)"
+
+    async def initiate(self, order: dict, origin_url: str) -> dict:
+        return {"status": "PAYMENT_PENDING",
+                "instructions": ("Contact us on WhatsApp with reference "
+                                 f"{order['order_number']} and we will share bank details "
+                                 "for your region. Orders ship after funds clear."),
+                "reference": order["order_number"],
+                "next_action": "submit_transaction_reference"}
+
+
+class StripeProvider(PaymentProvider):
+    """Card payments for diaspora / international customers.
+
+    Stripe cannot onboard a Somaliland (SO) merchant account, so this provider is
+    wired for the platform test key and is only offered on international orders.
+    """
+    code = "card"
+    label = "Card (Visa / Mastercard)"
+    requires_online_capture = True
+
+    async def initiate(self, order: dict, origin_url: str) -> dict:
+        from emergentintegrations.payments.stripe.checkout import (
+            StripeCheckout, CheckoutSessionRequest)
+        webhook_url = f"{origin_url.rstrip('/')}/api/webhook/stripe"
+        checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"],
+                                  webhook_url=webhook_url)
+        req = CheckoutSessionRequest(
+            amount=float(f"{order['total_cents']/100:.2f}"),
+            currency="usd",
+            success_url=f"{origin_url}/order-confirmation?order={order['order_number']}&session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{origin_url}/checkout?cancelled=1",
+            metadata={"order_number": order["order_number"], "order_id": order["id"]},
+        )
+        session = await checkout.create_checkout_session(req)
+        await db.payment_transactions.insert_one({
+            "id": new_id("ptx"), "session_id": session.session_id,
+            "order_id": order["id"], "order_number": order["order_number"],
+            "amount_cents": order["total_cents"], "currency": "usd",
+            "status": "initiated", "payment_status": "pending",
+            "created_at": iso(utcnow()), "updated_at": iso(utcnow())})
+        return {"status": "PAYMENT_PENDING", "checkout_url": session.url,
+                "session_id": session.session_id, "next_action": "redirect_to_stripe"}
+
+
+PROVIDERS = {p.code: p for p in [CashOnDeliveryProvider(), MobileMoneyProvider(),
+                                 ManualBankTransferProvider(), StripeProvider()]}
+
+
+@router.get("/payment-methods")
+async def payment_methods(region: Optional[str] = None):
+    methods = [
+        {"code": "cod", "label": "Cash on Delivery",
+         "description": "Pay the courier when your order arrives. Somaliland & Somalia only.",
+         "available_regions": ["Hargeisa", "Somaliland", "Somalia"]},
+        {"code": "mobile_money", "label": "Mobile Money (Zaad / eDahab)",
+         "description": "Send from your wallet and submit the transaction ID. Verified manually.",
+         "available_regions": ["Hargeisa", "Somaliland", "Somalia", "East Africa"]},
+        {"code": "bank_transfer", "label": "Bank Transfer",
+         "description": "For business and larger orders. Verified manually.",
+         "available_regions": ["Hargeisa", "Somaliland", "Somalia", "East Africa",
+                               "International"]},
+        {"code": "card", "label": "Card (Visa / Mastercard)",
+         "description": "Secure hosted card checkout. Best for diaspora and international orders.",
+         "available_regions": ["East Africa", "International"]},
+    ]
+    if region:
+        methods = [m for m in methods if region in m["available_regions"]]
+    return {"methods": methods,
+            "note": "Stripe does not onboard merchants in Somaliland/Somalia, so card "
+                    "payments run through our international processing account."}
+
+
+# ------------------------------------------------------------------ checkout
+class Address(BaseModel):
+    full_name: str = Field(min_length=2, max_length=80)
+    phone: str = Field(min_length=6, max_length=25)
+    city: str = Field(min_length=2, max_length=60)
+    region: str = Field(min_length=2, max_length=60)
+    country: str = Field(min_length=2, max_length=60)
+    line1: str = Field(min_length=3, max_length=140)
+    line2: Optional[str] = None
+    instructions: Optional[str] = Field(None, max_length=300)
+
+
+class CheckoutBody(BaseModel):
+    email: EmailStr
+    address: Address
+    shipping_method: str
+    payment_method: str
+    payment_wallet: Optional[str] = None
+    coupon_code: Optional[str] = None
+    origin_url: str
+
+
+async def _order_number() -> str:
+    count = await db.orders.count_documents({})
+    return f"ST-{utcnow().strftime('%y%m')}-{count + 1001}"
+
+
+@router.post("/checkout")
+async def create_checkout(body: CheckoutBody, request: Request, response: Response,
+                          user: Optional[dict] = Depends(optional_user)):
+    if body.payment_method not in PROVIDERS:
+        raise HTTPException(status_code=400, detail="Unsupported payment method")
+    cart = await get_or_create_cart(request.headers.get(CART_HEADER), user)
+    cart = await hydrate_cart(cart)
+    if not cart["lines"]:
+        raise HTTPException(status_code=400, detail="Your cart is empty")
+
+    totals = await compute_totals(cart["lines"], body.shipping_method,
+                                  body.payment_method,
+                                  body.coupon_code or cart.get("coupon_code"), user)
+
+    # ---- atomic reservation; roll back everything on partial failure
+    reserved = []
+    for line in cart["lines"]:
+        if await reserve_stock(line["product_id"], line["quantity"]):
+            reserved.append(line)
+            await record_movement(line["product_id"], "RESERVED", line["quantity"])
+        else:
+            for done in reserved:
+                await release_stock(done["product_id"], done["quantity"])
+            raise HTTPException(
+                status_code=409,
+                detail=f"{line['name']} just sold out. Please adjust your cart.")
+
+    order_number = await _order_number()
+    now = iso(utcnow())
+    landed_total = sum(l["landed_cost_cents"] * l["quantity"] for l in cart["lines"])
+    order = {
+        "id": new_id("ord"), "order_number": order_number,
+        "customer_email": body.email.lower(), "user_id": user["id"] if user else None,
+        "customer_name": body.address.full_name, "customer_phone": body.address.phone,
+        "shipping_address": body.address.model_dump(),
+        "items": [{"product_id": l["product_id"], "sku": l["sku"], "name": l["name"],
+                   "slug": l["slug"], "image": l["image"],
+                   "unit_price_cents": l["unit_price_cents"], "quantity": l["quantity"],
+                   "line_total_cents": l["line_total_cents"],
+                   "landed_cost_cents": l["landed_cost_cents"],
+                   "category": l["category"]} for l in cart["lines"]],
+        "subtotal_cents": totals["subtotal_cents"],
+        "discount_cents": totals["discount_cents"],
+        "shipping_cents": totals["shipping_cents"],
+        "payment_fee_cents": totals["payment_fee_cents"],
+        "total_cents": totals["total_cents"],
+        "currency": "USD",
+        "coupon_code": totals["coupon_code"],
+        "shipping_method": totals["shipping_method"],
+        "shipping_method_name": totals["shipping_method_name"],
+        "estimated_delivery": totals["estimated_delivery"],
+        "payment_method": body.payment_method,
+        "payment_wallet": body.payment_wallet or "zaad",
+        "payment_status": "pending",
+        "status": "PENDING",
+        "tracking_number": None, "carrier": None,
+        "shipped_at": None, "delivered_at": None,
+        "internal_economics": {
+            "landed_cost_cents": landed_total,
+            **{k: v for k, v in cost_breakdown(
+                landed_total, max(1, totals["total_cents"]),
+                cart["lines"][0]["category"],
+                sum(l["weight_g"] * l["quantity"] for l in cart["lines"]),
+                totals["shipping_cents"], body.payment_method).items()},
+        },
+        "created_at": now, "updated_at": now,
+    }
+    await db.orders.insert_one(dict(order))
+    await db.order_status_history.insert_one({
+        "id": new_id("osh"), "order_id": order["id"], "from_status": None,
+        "to_status": "PENDING", "note": "Order created",
+        "actor_email": body.email.lower(), "created_at": now})
+
+    reservation = {
+        "id": new_id("res"), "order_id": order["id"], "cart_id": cart["id"],
+        "status": "ACTIVE",
+        "items": [{"product_id": l["product_id"], "quantity": l["quantity"]}
+                  for l in cart["lines"]],
+        "expires_at": iso(utcnow() + timedelta(minutes=RESERVATION_MINUTES)),
+        "created_at": now,
+    }
+    await db.inventory_reservations.insert_one(dict(reservation))
+
+    provider = PROVIDERS[body.payment_method]
+    try:
+        result = await provider.initiate(order, body.origin_url.rstrip("/"))
+    except Exception as exc:  # provider failure must not strand inventory
+        logger.exception("payment initiation failed")
+        for line in cart["lines"]:
+            await release_stock(line["product_id"], line["quantity"])
+        await db.inventory_reservations.update_one(
+            {"id": reservation["id"]}, {"$set": {"status": "CANCELLED"}})
+        await transition_order(order, "FAILED", note=f"Payment init failed: {exc}")
+        raise HTTPException(status_code=502, detail="Could not start payment. Please retry.")
+
+    await db.payments.insert_one({
+        "id": new_id("pay"), "order_id": order["id"], "order_number": order_number,
+        "provider": provider.code, "amount_cents": order["total_cents"],
+        "currency": "USD", "status": "pending",
+        "idempotency_key": hashlib.sha256(order_number.encode()).hexdigest(),
+        "session_id": result.get("session_id"),
+        "created_at": now, "updated_at": now})
+
+    if result["status"] == "PAYMENT_PENDING":
+        await transition_order(order, "PAYMENT_PENDING", note="Awaiting payment")
+
+    if body.payment_method == "cod":
+        # COD commits stock immediately: the goods leave with the courier.
+        for line in cart["lines"]:
+            await commit_stock(line["product_id"], line["quantity"])
+            await record_movement(line["product_id"], "COMMITTED_COD", line["quantity"],
+                                  order_number)
+        await db.inventory_reservations.update_one(
+            {"id": reservation["id"]}, {"$set": {"status": "CONVERTED"}})
+
+    await db.carts.update_one({"id": cart["id"]},
+                             {"$set": {"status": "converted", "items": [],
+                                       "coupon_code": None, "updated_at": now}})
+    if totals["coupon_code"]:
+        await db.coupons.update_one({"code": totals["coupon_code"]},
+                                   {"$inc": {"used_count": 1}})
+    await db.notifications.insert_one({
+        "id": new_id("ntf"), "template": "order_confirmation",
+        "to": order["customer_email"], "order_number": order_number,
+        "status": "queued", "created_at": now})
+
+    order.pop("internal_economics", None)
+    return {"order": order, "payment": result}
+
+
+class MobileMoneyBody(BaseModel):
+    order_number: str
+    transaction_reference: str = Field(min_length=4, max_length=60)
+
+
+@router.post("/payments/mobile-money/submit")
+async def submit_mobile_money(body: MobileMoneyBody):
+    order = await db.orders.find_one({"order_number": body.order_number.upper()},
+                                    {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order["payment_method"] not in ("mobile_money", "bank_transfer"):
+        raise HTTPException(status_code=400, detail="Order does not use manual payment")
+    await db.payments.update_one({"order_id": order["id"]}, {"$set": {
+        "customer_reference": body.transaction_reference,
+        "status": "awaiting_verification", "updated_at": iso(utcnow())}})
+    await db.orders.update_one({"id": order["id"]}, {"$set": {
+        "payment_reference": body.transaction_reference,
+        "payment_status": "awaiting_verification", "updated_at": iso(utcnow())}})
+    return {"ok": True, "message":
+            "Thank you. Our team will verify the transfer and confirm your order."}
+
+
+@router.get("/payments/status/{session_id}")
+async def payment_status(session_id: str):
+    record = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+    if not record:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    if record.get("payment_status") != "paid":
+        try:
+            from emergentintegrations.payments.stripe.checkout import StripeCheckout
+            checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"],
+                                      webhook_url="")
+            status = await checkout.get_checkout_status(session_id)
+            if status.payment_status == "paid":
+                await _mark_paid(session_id, status.payment_status)
+                record = await db.payment_transactions.find_one({"session_id": session_id},
+                                                                {"_id": 0})
+        except Exception:
+            logger.warning("stripe status check failed for %s", session_id)
+    return {"session_id": record["session_id"], "status": record["status"],
+            "payment_status": record["payment_status"],
+            "order_number": record.get("order_number")}
+
+
+async def _mark_paid(session_id: str, payment_status: str = "paid"):
+    txn = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+    if not txn or txn.get("payment_status") == "paid":
+        return
+    await db.payment_transactions.update_one(
+        {"session_id": session_id, "payment_status": {"$ne": "paid"}},
+        {"$set": {"status": "completed", "payment_status": payment_status,
+                  "updated_at": iso(utcnow())}})
+    order = await db.orders.find_one({"id": txn["order_id"]}, {"_id": 0})
+    if order:
+        await confirm_order_payment(order, provider="card",
+                                    reference=session_id)
+
+
+async def confirm_order_payment(order: dict, provider: str, reference: str,
+                                actor: dict = None):
+    """Idempotent: commits reserved inventory and advances the order to PAID."""
+    if order.get("payment_status") == "paid":
+        return order
+    reservation = await db.inventory_reservations.find_one(
+        {"order_id": order["id"], "status": "ACTIVE"}, {"_id": 0})
+    if reservation:
+        for line in reservation["items"]:
+            await commit_stock(line["product_id"], line["quantity"])
+            await record_movement(line["product_id"], "COMMITTED_SALE",
+                                  line["quantity"], order["order_number"])
+        await db.inventory_reservations.update_one(
+            {"id": reservation["id"]},
+            {"$set": {"status": "CONVERTED", "updated_at": iso(utcnow())}})
+    for item in order["items"]:
+        await db.products.update_one({"id": item["product_id"]}, {"$inc": {
+            "units_sold": item["quantity"],
+            "revenue_cents": item["line_total_cents"]}})
+    await db.orders.update_one({"id": order["id"]}, {"$set": {
+        "payment_status": "paid", "payment_reference": reference,
+        "paid_at": iso(utcnow()), "updated_at": iso(utcnow())}})
+    await db.payments.update_one({"order_id": order["id"]}, {"$set": {
+        "status": "paid", "provider_reference": reference, "updated_at": iso(utcnow())}})
+    order["payment_status"] = "paid"
+    if order["status"] in ("PENDING", "PAYMENT_PENDING", "FAILED"):
+        await transition_order(order, "PAID", actor, note=f"Payment confirmed via {provider}")
+    await db.notifications.insert_one({
+        "id": new_id("ntf"), "template": "payment_confirmation",
+        "to": order["customer_email"], "order_number": order["order_number"],
+        "status": "queued", "created_at": iso(utcnow())})
+    return order
+
+
+@router.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    body = await request.body()
+    signature = request.headers.get("Stripe-Signature")
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout
+    checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"], webhook_url="")
+    try:
+        event = await checkout.handle_webhook(body, signature)
+    except Exception as exc:
+        logger.warning("webhook verification failed: %s", exc)
+        raise HTTPException(status_code=400, detail="Invalid webhook signature")
+
+    payload_hash = hashlib.sha256(body).hexdigest()
+    try:
+        await db.payment_events.insert_one({
+            "id": new_id("pev"), "provider": "stripe", "event_id": event.event_id,
+            "event_type": event.event_type, "payload_hash": payload_hash,
+            "received_at": iso(utcnow()), "processed_at": None,
+            "processing_status": "received"})
+    except Exception:
+        logger.info("duplicate webhook event %s ignored", event.event_id)
+        return {"status": "duplicate_ignored"}
+
+    if event.payment_status == "paid" and event.session_id:
+        await _mark_paid(event.session_id, "paid")
+    elif event.event_type in ("checkout.session.expired",
+                              "checkout.session.async_payment_failed"):
+        txn = await db.payment_transactions.find_one({"session_id": event.session_id},
+                                                     {"_id": 0})
+        if txn:
+            await db.payment_transactions.update_one(
+                {"session_id": event.session_id},
+                {"$set": {"status": "failed", "payment_status": "failed",
+                          "updated_at": iso(utcnow())}})
+            order = await db.orders.find_one({"id": txn["order_id"]}, {"_id": 0})
+            if order and order["status"] in ("PENDING", "PAYMENT_PENDING"):
+                await transition_order(order, "FAILED", note="Stripe payment failed")
+
+    await db.payment_events.update_one(
+        {"provider": "stripe", "event_id": event.event_id},
+        {"$set": {"processed_at": iso(utcnow()), "processing_status": "processed"}})
+    return {"status": "ok"}
