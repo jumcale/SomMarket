@@ -24,11 +24,12 @@ import core  # noqa: E402
 import routes_admin  # noqa: E402
 import routes_auth  # noqa: E402
 import routes_checkout  # noqa: E402
+import refunds  # noqa: E402
 import routes_shop  # noqa: E402
 import seed_data  # noqa: E402
 import server  # noqa: E402
 
-DB_MODULES = (core, commerce, routes_auth, routes_shop, routes_checkout, routes_admin,
+DB_MODULES = (core, commerce, refunds, routes_auth, routes_shop, routes_checkout, routes_admin,
               seed_data, server)
 
 

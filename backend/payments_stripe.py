@@ -1,4 +1,4 @@
-"""Thin adapter over the official Stripe SDK: Checkout Sessions and webhooks.
+"""Thin adapter over the official Stripe SDK: Checkout Sessions, refunds, webhooks.
 
 All Stripe SDK usage lives here so the routes deal only in plain dataclasses and
 tests can replace these functions without network access.
@@ -45,10 +45,22 @@ class CheckoutSession:
 
 
 @dataclass(frozen=True)
+class RefundResult:
+    id: str
+    status: Optional[str]           # pending | requires_action | succeeded | failed | canceled
+    amount: Optional[int]
+    currency: Optional[str]
+    payment_intent_id: Optional[str]
+    failure_reason: Optional[str]
+    metadata_refund_id: Optional[str]  # our refunds.id, set when the refund was created
+
+
+@dataclass(frozen=True)
 class WebhookEvent:
     id: str
     type: str
-    session: Optional[CheckoutSession]  # set for checkout.session.* events
+    session: Optional[CheckoutSession] = None  # checkout.session.* events
+    refund: Optional[RefundResult] = None      # refund.* events
 
 
 _client: Optional[stripe.StripeClient] = None
@@ -79,6 +91,27 @@ def _session_from(obj) -> CheckoutSession:
         id=obj["id"], url=obj.get("url"), status=obj.get("status"),
         payment_status=obj.get("payment_status"), amount_total=obj.get("amount_total"),
         currency=obj.get("currency"), payment_intent_id=payment_intent)
+
+
+def _refund_from(obj) -> RefundResult:
+    payment_intent = obj.get("payment_intent")
+    if payment_intent is not None and not isinstance(payment_intent, str):
+        payment_intent = payment_intent.get("id")
+    metadata = obj.get("metadata") or {}
+    return RefundResult(
+        id=obj["id"], status=obj.get("status"), amount=obj.get("amount"),
+        currency=obj.get("currency"), payment_intent_id=payment_intent,
+        failure_reason=obj.get("failure_reason"),
+        metadata_refund_id=metadata.get("refund_id"))
+
+
+async def create_refund(payment_intent_id: str, amount_cents: int, idempotency_key: str,
+                        metadata: dict) -> RefundResult:
+    refund = await get_client().v1.refunds.create_async(
+        params={"payment_intent": payment_intent_id, "amount": int(amount_cents),
+                "reason": "requested_by_customer", "metadata": metadata},
+        options={"idempotency_key": idempotency_key})
+    return _refund_from(refund)
 
 
 async def create_checkout_session(order: dict, origin_url: str) -> CheckoutSession:
@@ -126,5 +159,8 @@ def parse_webhook(payload: bytes, signature: Optional[str]) -> WebhookEvent:
     except (ValueError, stripe.SignatureVerificationError) as exc:
         raise WebhookVerificationError(str(exc)) from exc
     obj = event["data"]["object"]
-    session = _session_from(obj) if obj.get("object") == "checkout.session" else None
-    return WebhookEvent(id=event["id"], type=event["type"], session=session)
+    kind = obj.get("object")
+    return WebhookEvent(
+        id=event["id"], type=event["type"],
+        session=_session_from(obj) if kind == "checkout.session" else None,
+        refund=_refund_from(obj) if kind == "refund" else None)

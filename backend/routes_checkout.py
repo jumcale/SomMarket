@@ -17,6 +17,7 @@ from core import (db, new_id, iso, utcnow, optional_user, current_user, parse_dt
 from engine import cost_breakdown
 from commerce import get_or_create_cart, hydrate_cart, compute_totals
 import payments_stripe
+import refunds
 
 logger = logging.getLogger("somtech.checkout")
 router = APIRouter(tags=["checkout"])
@@ -444,6 +445,7 @@ async def confirm_order_payment(order: dict, provider: str, reference: str,
 
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 FAILED_EVENTS = ("checkout.session.expired", "checkout.session.async_payment_failed")
+REFUND_EVENTS = ("refund.created", "refund.updated", "refund.failed")
 
 
 @router.post("/webhook/stripe")
@@ -469,7 +471,9 @@ async def stripe_webhook(request: Request):
         return {"status": "duplicate_ignored"}
 
     session = event.session
-    if session and event.type in PAID_EVENTS and session.payment_status == "paid":
+    if event.refund and event.type in REFUND_EVENTS:
+        await refunds.apply_stripe_refund_update(event.refund)
+    elif session and event.type in PAID_EVENTS and session.payment_status == "paid":
         await _mark_paid(session)
     elif session and event.type in FAILED_EVENTS:
         txn = await db.payment_transactions.find_one({"session_id": session.id}, {"_id": 0})

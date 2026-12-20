@@ -28,7 +28,8 @@ backend/
   routes_auth.py      register/login/refresh/logout, password reset, roles
   routes_shop.py      catalogue, cart, wishlist, reviews, order tracking
   routes_checkout.py  checkout, payment providers, Stripe webhook
-  payments_stripe.py  Stripe SDK adapter (Checkout Sessions, webhook verification)
+  payments_stripe.py  Stripe SDK adapter (Checkout Sessions, refunds, webhook verification)
+  refunds.py          refund logic shared by the admin endpoint and Stripe webhooks
   routes_admin.py     dashboard, analytics, products, inventory, orders, research, coupons
   seed_data.py        demo catalogue (seeded on first start)
   tests/              pytest suite (in-memory MongoDB mock)
@@ -104,7 +105,8 @@ STRIPE_WEBHOOK_SECRET=whsec_...
 In production, create a webhook endpoint in the Stripe dashboard for
 `https://<your-domain>/api/webhook/stripe` with these events:
 `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
-`checkout.session.async_payment_failed` and `checkout.session.expired`.
+`checkout.session.async_payment_failed`, `checkout.session.expired`,
+`refund.created`, `refund.updated` and `refund.failed`.
 
 Safeguards:
 - Amounts are sent in integer cents.
@@ -115,6 +117,33 @@ Safeguards:
   `paid_requires_refund` instead of reviving the order.
 - Stripe can't onboard merchants registered in Somaliland/Somalia, so card
   payments need an international Stripe account.
+
+## Refunds
+
+`POST /api/admin/orders/{order_number}/refund` (manager role or higher)
+
+```json
+{ "reason": "Item returned", "amount": 12.50, "restock": false }
+```
+
+- **`amount`** (USD) is optional. Leave it out to refund the remaining balance.
+  You can make several partial refunds up to the order total.
+- **`restock`** defaults to `true` for a full refund and `false` for a partial
+  one. Restocking on a partial refund is rejected.
+- **Card orders** are refunded through the Stripe Refunds API. The request has an
+  idempotency key, so a double submit refunds only once. Refunds Stripe can't
+  finish immediately leave the order in `REFUND_PENDING` until a `refund.*`
+  webhook settles it. A refund that fails later releases the amount again and
+  queues an `admin_refund_failed` notification.
+- **Cash on delivery, mobile money and bank transfer** are recorded as paid out
+  by staff. Recording one confirms that the money was returned.
+- Only orders with a captured payment can be refunded. Cancel unpaid orders
+  instead.
+- `GET /api/admin/orders/{order_number}/refunds` lists an order's refunds.
+
+Order fields: `refunded_cents` is the amount committed to refunds (pending plus
+succeeded). `refund_settled_cents` is the amount actually paid back.
+`payment_status` is one of `refund_pending`, `partially_refunded` or `refunded`.
 
 ## Tests
 
@@ -137,9 +166,8 @@ need a real database to verify.
 - **Emergent dependency:** Google login still uses Emergent's OAuth session
   endpoint and should be replaced with your own OAuth before self-hosted
   production use.
-- **Refunds are recorded, not executed:** the admin refund endpoint updates the
-  order but does not call the Stripe Refunds API. Card refunds must be issued in
-  the Stripe dashboard (the PaymentIntent id is stored on the transaction).
+- **Refunds made in the Stripe dashboard aren't tracked.** Only refunds issued
+  through `POST /api/admin/orders/{n}/refund` update the order.
 - **Checkout is not a DB transaction:** stock reserved during a failed checkout
   is rolled back in application code, or freed by the 10-minute reservation
   sweeper after a crash.
