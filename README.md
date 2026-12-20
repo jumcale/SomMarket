@@ -3,9 +3,8 @@
 E-commerce platform for technology accessories in Somaliland and Somalia, with a
 built-in pricing, margin and product-opportunity engine for the store operator.
 
-> **Status:** the backend API is functional. The frontend is still the
-> scaffold placeholder; the storefront and admin dashboard are not built yet.
-> `design_guidelines.json` holds the intended design system.
+> **Status:** the backend API, the storefront and the admin dashboard work.
+> A static preview runs on GitHub Pages in demo mode (see [Preview](#preview-github-pages)).
 
 ## Stack
 
@@ -15,7 +14,7 @@ built-in pricing, margin and product-opportunity engine for the store operator.
 | Database | MongoDB 7                                                      |
 | Auth     | JWT in httpOnly cookies, bcrypt, role-based access (4 levels)  |
 | Payments | Cash on delivery, Zaad/eDahab mobile money and bank transfer (verified by hand), card via Stripe Checkout (official `stripe` SDK) |
-| Frontend | React 19, CRA + craco, Tailwind, shadcn/ui *(scaffold only)*    |
+| Frontend | React 19, React Router, TanStack Query, Tailwind, Recharts, Phosphor icons |
 
 ## Repository layout
 
@@ -33,7 +32,13 @@ backend/
   routes_admin.py     dashboard, analytics, products, inventory, orders, research, coupons
   seed_data.py        demo catalogue (seeded on first start)
   tests/              pytest suite (in-memory MongoDB mock)
-frontend/             React app (placeholder)
+frontend/src/
+  lib/                api client (live + demo transports), formatting, config
+  context/            auth and cart state
+  pages/store/        storefront: home, catalogue, product, checkout, tracking, account
+  pages/admin/        admin (dark mode): dashboard, orders, inventory, products
+scripts/
+  export_demo_data.py snapshot of real API responses for the static preview
 docker-compose.yml    MongoDB + API for local development
 ```
 
@@ -65,8 +70,35 @@ The API is served under `/api`. Interactive docs are at `http://localhost:8001/d
 
 ```bash
 cd frontend
-cp .env.example .env
+cp .env.example .env                     # REACT_APP_BACKEND_URL=http://localhost:8001
 yarn install && yarn start               # http://localhost:3000
+```
+
+To sign in to the admin, use `ADMIN_EMAIL` / `ADMIN_PASSWORD` from `backend/.env`.
+
+## Preview (GitHub Pages)
+
+GitHub Pages only hosts static files, so the preview runs the frontend in
+**demo mode** (`REACT_APP_DEMO_MODE=true`):
+
+- Catalogue and admin data come from `scripts/export_demo_data.py`. The script
+  runs the real API in-process on an in-memory database, seeds the catalogue and
+  places simulated orders through the real checkout and admin endpoints. Every
+  page is labelled as a preview.
+- Cart, checkout and order tracking run in the browser (localStorage) with the
+  same pricing and delivery rules as the backend. Nothing is charged or shipped.
+- Admin actions (status changes, refunds) are disabled. Use the "Store admin
+  dashboard" button on the sign-in page to explore it.
+
+`.github/workflows/pages.yml` runs the backend tests, regenerates the snapshot,
+builds and deploys on every push to `main`.
+
+Build the preview locally:
+
+```bash
+pip install -r backend/requirements-dev.txt
+python scripts/export_demo_data.py
+cd frontend && PUBLIC_URL=/SomMarket yarn build:pages   # output in frontend/build
 ```
 
 ## Configuration
@@ -160,7 +192,9 @@ need a real database to verify.
 
 ## Known limitations
 
-- **Frontend not implemented.**
+- **No live deployment.** The Pages preview is static. A live store needs the
+  API and MongoDB on a container host, with `REACT_APP_BACKEND_URL` pointing at
+  it and the frontend's origin listed in `CORS_ORIGINS`.
 - **No email sender.** Password reset and order notifications are queued in
   the `notifications` collection, but nothing sends them yet.
 - **Emergent dependency:** Google login still uses Emergent's OAuth session

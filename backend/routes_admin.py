@@ -424,6 +424,13 @@ async def adjust_stock(product_id: str, body: StockBody,
 
 
 # ------------------------------------------------------------------ orders
+MONEY_STATES = {
+    "PAID": "Use 'verify payment' to mark an order as paid.",
+    "REFUND_PENDING": "Use the refund action to refund an order.",
+    "REFUNDED": "Use the refund action to refund an order.",
+}
+
+
 class StatusBody(BaseModel):
     status: str
     note: str = ""
@@ -444,7 +451,9 @@ async def admin_orders(status: Optional[str] = None, q: Optional[str] = None,
     items = await db.orders.find(query, {"_id": 0}).sort(
         [("created_at", -1)]).to_list(1000)
     return {"items": items, "total": len(items),
-            "states": ORDER_STATES, "transitions": TRANSITIONS}
+            "states": ORDER_STATES, "transitions": TRANSITIONS,
+            "manual_transitions": {source: [t for t in targets if t not in MONEY_STATES]
+                                   for source, targets in TRANSITIONS.items()}}
 
 
 @router.get("/orders/{order_number}")
@@ -466,6 +475,10 @@ async def set_order_status(order_number: str, body: StatusBody,
         raise HTTPException(status_code=404, detail="Order not found")
     if body.status not in ORDER_STATES:
         raise HTTPException(status_code=400, detail="Unknown status")
+    if body.status in MONEY_STATES:
+        # A bare status change would skip committing reserved stock (PAID) or the
+        # refund ledger and Stripe (REFUND_PENDING / REFUNDED).
+        raise HTTPException(status_code=409, detail=MONEY_STATES[body.status])
     extra = {}
     if body.tracking_number:
         extra["tracking_number"] = body.tracking_number

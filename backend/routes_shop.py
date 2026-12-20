@@ -14,7 +14,12 @@ PUBLIC_HIDE = {"_id": 0, "supplier_name": 0, "supplier_sku": 0, "supplier_cost_c
                "component_scores": 0, "risk_index": 0, "target_margin_pct": 0,
                "pricing_flags": 0, "opportunity_score": 0, "opportunity_classification": 0,
                "opportunity_decision": 0, "risk_level": 0, "confidence": 0,
-               "demand_score": 0, "signal_evidence": 0}
+               "demand_score": 0, "signal_evidence": 0,
+               # sales performance and operations data are internal too
+               "revenue_cents": 0, "units_sold": 0, "views": 0, "cart_adds": 0,
+               "competitor_price_cents": 0, "competitor_price_evidence": 0,
+               "stock_quantity": 0, "reserved_quantity": 0, "reorder_point": 0,
+               "lifecycle_status": 0}
 
 SORTS = {
     "relevance": [("featured", -1), ("created_at", -1)],

@@ -334,3 +334,25 @@ class TestManualRefunds:
         dash = (await client.get("/api/admin/dashboard", headers=manager)).json()
         assert dash["refunds_cents"] == 400
         assert dash["revenue_cents"] == TOTAL - 400
+
+
+# ------------------------------------------------------------------------------ status bypass
+class TestStatusEndpointGuards:
+    """Money states must go through verify-payment / refund, never a bare status change."""
+
+    @pytest.mark.parametrize("target,status", [
+        ("PAID", "PAYMENT_PENDING"), ("REFUND_PENDING", "DELIVERED"), ("REFUNDED", "REFUND_PENDING"),
+    ])
+    async def test_money_states_rejected(self, client, db, manager, target, status):
+        await make_order(db, method="mobile_money", status=status, payment_status="pending")
+        r = await client.patch("/api/admin/orders/ST-2612-AAAAAAAA/status",
+                               json={"status": target}, headers=manager)
+        assert r.status_code == 409
+        assert (await order_of(db))["status"] == status
+
+    async def test_fulfilment_states_still_allowed(self, client, db, manager):
+        await make_order(db, method="cod", status="PROCESSING")
+        r = await client.patch("/api/admin/orders/ST-2612-AAAAAAAA/status",
+                               json={"status": "PACKED"}, headers=manager)
+        assert r.status_code == 200
+        assert (await order_of(db))["status"] == "PACKED"

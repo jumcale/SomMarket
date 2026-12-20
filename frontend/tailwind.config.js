@@ -7,12 +7,16 @@ module.exports = {
   ],
   theme: {
     extend: {
-      borderRadius: {
-        lg: 'var(--radius)',
-        md: 'calc(var(--radius) - 2px)',
-        sm: 'calc(var(--radius) - 4px)'
+      fontFamily: {
+        display: ['Outfit', 'system-ui', 'sans-serif'],
+        sans: ['"IBM Plex Sans"', 'system-ui', 'sans-serif'],
       },
       colors: {
+        brand: { DEFAULT: '#002FA7', dark: '#00227A', light: '#E6EBF7', admin: '#0055FF' },
+        ink: { DEFAULT: '#0A0A0A', soft: '#52525B' },
+        alert: '#FF3B30',
+        success: '#34C759',
+        decision: { buy: '#10B981', test: '#F59E0B', watch: '#3B82F6', reject: '#EF4444' },
         background: 'hsl(var(--background))',
         foreground: 'hsl(var(--foreground))',
         card: {
@@ -53,6 +57,11 @@ module.exports = {
           '4': 'hsl(var(--chart-4))',
           '5': 'hsl(var(--chart-5))'
         }
+      },
+      borderRadius: {
+        lg: 'var(--radius)',
+        md: 'calc(var(--radius) - 2px)',
+        sm: 'calc(var(--radius) - 4px)'
       },
       keyframes: {
         'accordion-down': {
