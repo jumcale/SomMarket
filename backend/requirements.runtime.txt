@@ -1,10 +1,6 @@
 # Minimal runtime dependencies for the API (used by the Dockerfile).
 # requirements.txt is a full freeze of the Emergent dev image and includes
 # packages served only from Emergent's private index.
-#
-# Optional: card payments (StripeProvider) import `emergentintegrations`, which is
-# only available from Emergent's package index. Without it, checkout with
-# payment_method="card" fails with 502 and the other payment methods still work.
 fastapi==0.110.1
 starlette==0.37.2
 uvicorn[standard]==0.25.0
@@ -17,3 +13,5 @@ bcrypt==4.1.3
 python-dotenv==1.2.2
 python-multipart==0.0.32
 requests==2.34.2
+stripe==14.4.1
+httpx==0.28.1
