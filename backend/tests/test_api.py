@@ -221,3 +221,26 @@ class TestMobileMoneySubmission:
         await db.orders.update_one({"order_number": number},
                                    {"$set": {"payment_status": "paid", "status": "PAID"}})
         assert (await self.submit(client, number, "buyer@test.example")).status_code == 409
+
+
+INTERNAL_FIELDS = {"supplier_cost_cents", "landed_cost_cents", "opportunity_score",
+                   "revenue_cents", "units_sold", "views", "cart_adds",
+                   "competitor_price_cents", "stock_quantity", "reserved_quantity",
+                   "reorder_point", "signals"}
+
+
+@pytest.mark.usefixtures("catalogue")
+class TestPublicCatalogue:
+    async def test_listing_hides_internal_fields(self, client, db):
+        await db.products.update_many({}, {"$set": {
+            "revenue_cents": 5000, "units_sold": 3, "competitor_price_cents": 1500,
+            "reorder_point": 4, "signals": {"demand": 7}, "opportunity_score": 80}})
+        items = (await client.get("/api/products")).json()["items"]
+        assert items
+        for item in items:
+            assert not INTERNAL_FIELDS & set(item), INTERNAL_FIELDS & set(item)
+            assert "available_quantity" in item and "price_cents" in item
+
+    async def test_detail_hides_internal_fields(self, client):
+        data = (await client.get("/api/products/usb-c-cable")).json()
+        assert not INTERNAL_FIELDS & set(data["product"])
