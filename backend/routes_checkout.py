@@ -3,17 +3,21 @@ import os
 import logging
 import hashlib
 import json
+import secrets
 from abc import ABC, abstractmethod
 from datetime import timedelta
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Request, Response, Depends
 from pydantic import BaseModel, EmailStr, Field
+from pymongo.errors import DuplicateKeyError
 
 from core import (db, new_id, iso, utcnow, optional_user, current_user, parse_dt,
                   reserve_stock, release_stock, commit_stock, record_movement,
                   transition_order, RESERVATION_MINUTES, audit)
 from engine import cost_breakdown
 from commerce import get_or_create_cart, hydrate_cart, compute_totals
+import payments_stripe
+import refunds
 
 logger = logging.getLogger("somtech.checkout")
 router = APIRouter(tags=["checkout"])
@@ -30,6 +34,10 @@ class PaymentProvider(ABC):
     code: str
     label: str
     requires_online_capture: bool = False
+    reservation_minutes: int = RESERVATION_MINUTES
+
+    def is_available(self) -> bool:
+        return True
 
     @abstractmethod
     async def initiate(self, order: dict, origin_url: str) -> dict:
@@ -79,37 +87,30 @@ class ManualBankTransferProvider(PaymentProvider):
 
 
 class StripeProvider(PaymentProvider):
-    """Card payments for diaspora / international customers.
+    """Card payments for diaspora / international customers via Stripe Checkout.
 
-    Stripe cannot onboard a Somaliland (SO) merchant account, so this provider is
-    wired for the platform test key and is only offered on international orders.
+    Stripe cannot onboard a Somaliland (SO) merchant account, so this provider runs
+    on an international Stripe account and is only offered on international orders.
     """
     code = "card"
     label = "Card (Visa / Mastercard)"
     requires_online_capture = True
+    # Outlive the Checkout Session so it can never be paid after stock was released.
+    reservation_minutes = payments_stripe.SESSION_TTL_MINUTES + 2
+
+    def is_available(self) -> bool:
+        return payments_stripe.is_configured()
 
     async def initiate(self, order: dict, origin_url: str) -> dict:
-        from emergentintegrations.payments.stripe.checkout import (
-            StripeCheckout, CheckoutSessionRequest)
-        webhook_url = f"{origin_url.rstrip('/')}/api/webhook/stripe"
-        checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"],
-                                  webhook_url=webhook_url)
-        req = CheckoutSessionRequest(
-            amount=float(f"{order['total_cents']/100:.2f}"),
-            currency="usd",
-            success_url=f"{origin_url}/order-confirmation?order={order['order_number']}&session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{origin_url}/checkout?cancelled=1",
-            metadata={"order_number": order["order_number"], "order_id": order["id"]},
-        )
-        session = await checkout.create_checkout_session(req)
+        session = await payments_stripe.create_checkout_session(order, origin_url)
         await db.payment_transactions.insert_one({
-            "id": new_id("ptx"), "session_id": session.session_id,
+            "id": new_id("ptx"), "session_id": session.id,
             "order_id": order["id"], "order_number": order["order_number"],
-            "amount_cents": order["total_cents"], "currency": "usd",
+            "amount_cents": order["total_cents"], "currency": payments_stripe.CURRENCY,
             "status": "initiated", "payment_status": "pending",
             "created_at": iso(utcnow()), "updated_at": iso(utcnow())})
         return {"status": "PAYMENT_PENDING", "checkout_url": session.url,
-                "session_id": session.session_id, "next_action": "redirect_to_stripe"}
+                "session_id": session.id, "next_action": "redirect_to_stripe"}
 
 
 PROVIDERS = {p.code: p for p in [CashOnDeliveryProvider(), MobileMoneyProvider(),
@@ -133,6 +134,7 @@ async def payment_methods(region: Optional[str] = None):
          "description": "Secure hosted card checkout. Best for diaspora and international orders.",
          "available_regions": ["East Africa", "International"]},
     ]
+    methods = [m for m in methods if PROVIDERS[m["code"]].is_available()]
     if region:
         methods = [m for m in methods if region in m["available_regions"]]
     return {"methods": methods,
@@ -162,15 +164,28 @@ class CheckoutBody(BaseModel):
     origin_url: str
 
 
+ORDER_NUMBER_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I ambiguity
+
+
 async def _order_number() -> str:
-    count = await db.orders.count_documents({})
-    return f"ST-{utcnow().strftime('%y%m')}-{count + 1001}"
+    """Random, non-sequential order number.
+
+    A count-based sequence raced under concurrent checkouts (duplicate key on the
+    unique index) and let anyone enumerate other customers' orders.
+    """
+    for _ in range(5):
+        suffix = "".join(secrets.choice(ORDER_NUMBER_ALPHABET) for _ in range(8))
+        number = f"ST-{utcnow().strftime('%y%m')}-{suffix}"
+        if not await db.orders.find_one({"order_number": number}, {"_id": 1}):
+            return number
+    raise HTTPException(status_code=503, detail="Could not allocate an order number")
 
 
 @router.post("/checkout")
 async def create_checkout(body: CheckoutBody, request: Request, response: Response,
                           user: Optional[dict] = Depends(optional_user)):
-    if body.payment_method not in PROVIDERS:
+    provider = PROVIDERS.get(body.payment_method)
+    if not provider or not provider.is_available():
         raise HTTPException(status_code=400, detail="Unsupported payment method")
     cart = await get_or_create_cart(request.headers.get(CART_HEADER), user)
     cart = await hydrate_cart(cart)
@@ -245,12 +260,11 @@ async def create_checkout(body: CheckoutBody, request: Request, response: Respon
         "status": "ACTIVE",
         "items": [{"product_id": l["product_id"], "quantity": l["quantity"]}
                   for l in cart["lines"]],
-        "expires_at": iso(utcnow() + timedelta(minutes=RESERVATION_MINUTES)),
+        "expires_at": iso(utcnow() + timedelta(minutes=provider.reservation_minutes)),
         "created_at": now,
     }
     await db.inventory_reservations.insert_one(dict(reservation))
 
-    provider = PROVIDERS[body.payment_method]
     try:
         result = await provider.initiate(order, body.origin_url.rstrip("/"))
     except Exception as exc:  # provider failure must not strand inventory
@@ -299,17 +313,24 @@ async def create_checkout(body: CheckoutBody, request: Request, response: Respon
 
 class MobileMoneyBody(BaseModel):
     order_number: str
+    email: EmailStr
     transaction_reference: str = Field(min_length=4, max_length=60)
 
 
 @router.post("/payments/mobile-money/submit")
 async def submit_mobile_money(body: MobileMoneyBody):
-    order = await db.orders.find_one({"order_number": body.order_number.upper()},
-                                    {"_id": 0})
+    # The order number alone is not proof of ownership: require the checkout email
+    # too (same rule as /track-order) and give one answer for "missing" and "wrong email".
+    order = await db.orders.find_one({"order_number": body.order_number.strip().upper(),
+                                      "customer_email": body.email.lower()},
+                                     {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order["payment_method"] not in ("mobile_money", "bank_transfer"):
         raise HTTPException(status_code=400, detail="Order does not use manual payment")
+    if order.get("payment_status") == "paid" or order["status"] not in (
+            "PENDING", "PAYMENT_PENDING"):
+        raise HTTPException(status_code=409, detail="This order is no longer awaiting payment")
     await db.payments.update_one({"order_id": order["id"]}, {"$set": {
         "customer_reference": body.transaction_reference,
         "status": "awaiting_verification", "updated_at": iso(utcnow())}})
@@ -326,34 +347,66 @@ async def payment_status(session_id: str):
     if not record:
         raise HTTPException(status_code=404, detail="Transaction not found")
     if record.get("payment_status") != "paid":
+        # Webhooks are authoritative; polling only shortens the wait on the
+        # confirmation page if the webhook has not arrived yet.
         try:
-            from emergentintegrations.payments.stripe.checkout import StripeCheckout
-            checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"],
-                                      webhook_url="")
-            status = await checkout.get_checkout_status(session_id)
-            if status.payment_status == "paid":
-                await _mark_paid(session_id, status.payment_status)
+            session = await payments_stripe.retrieve_checkout_session(session_id)
+            if session.payment_status == "paid":
+                await _mark_paid(session)
                 record = await db.payment_transactions.find_one({"session_id": session_id},
                                                                 {"_id": 0})
         except Exception:
-            logger.warning("stripe status check failed for %s", session_id)
+            logger.warning("stripe status check failed for %s", session_id, exc_info=True)
     return {"session_id": record["session_id"], "status": record["status"],
             "payment_status": record["payment_status"],
             "order_number": record.get("order_number")}
 
 
-async def _mark_paid(session_id: str, payment_status: str = "paid"):
-    txn = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+async def _mark_paid(session: "payments_stripe.CheckoutSession"):
+    """Idempotently record a paid Checkout Session and confirm its order.
+
+    The amount Stripe collected must equal the amount we asked for, and a payment
+    that lands on an order which is no longer awaiting payment is flagged for a
+    refund instead of silently reviving the order.
+    """
+    txn = await db.payment_transactions.find_one({"session_id": session.id}, {"_id": 0})
     if not txn or txn.get("payment_status") == "paid":
         return
-    await db.payment_transactions.update_one(
-        {"session_id": session_id, "payment_status": {"$ne": "paid"}},
-        {"$set": {"status": "completed", "payment_status": payment_status,
-                  "updated_at": iso(utcnow())}})
+    now = iso(utcnow())
+    if (session.amount_total != txn["amount_cents"]
+            or (session.currency or "").lower() != txn.get("currency", "usd")):
+        logger.error("stripe amount mismatch for %s: expected %s %s, got %s %s",
+                     session.id, txn["amount_cents"], txn.get("currency"),
+                     session.amount_total, session.currency)
+        await db.payment_transactions.update_one({"session_id": session.id}, {"$set": {
+            "status": "amount_mismatch", "received_amount_cents": session.amount_total,
+            "updated_at": now}})
+        return
+    result = await db.payment_transactions.update_one(
+        {"session_id": session.id, "payment_status": {"$ne": "paid"}},
+        {"$set": {"status": "completed", "payment_status": "paid",
+                  "payment_intent_id": session.payment_intent_id, "updated_at": now}})
+    if not result.modified_count:
+        return  # a concurrent webhook/poll already handled it
     order = await db.orders.find_one({"id": txn["order_id"]}, {"_id": 0})
-    if order:
-        await confirm_order_payment(order, provider="card",
-                                    reference=session_id)
+    if not order:
+        return
+    if order["status"] not in ("PENDING", "PAYMENT_PENDING", "FAILED"):
+        logger.error("payment %s received for order %s in status %s: refund required",
+                     session.id, order["order_number"], order["status"])
+        await db.orders.update_one({"id": order["id"]}, {"$set": {
+            "payment_status": "paid_requires_refund",
+            "payment_reference": session.payment_intent_id or session.id,
+            "updated_at": now}})
+        await db.notifications.insert_one({
+            "id": new_id("ntf"), "template": "admin_refund_required",
+            "to": "admin", "order_number": order["order_number"],
+            "status": "queued", "created_at": now})
+        await audit(None, "payment.paid_after_close", "order", order["id"],
+                    {"session_id": session.id, "status": order["status"]})
+        return
+    await confirm_order_payment(order, provider="card",
+                                reference=session.payment_intent_id or session.id)
 
 
 async def confirm_order_payment(order: dict, provider: str, reference: str,
@@ -390,45 +443,50 @@ async def confirm_order_payment(order: dict, provider: str, reference: str,
     return order
 
 
+PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+FAILED_EVENTS = ("checkout.session.expired", "checkout.session.async_payment_failed")
+REFUND_EVENTS = ("refund.created", "refund.updated", "refund.failed")
+
+
 @router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
     body = await request.body()
-    signature = request.headers.get("Stripe-Signature")
-    from emergentintegrations.payments.stripe.checkout import StripeCheckout
-    checkout = StripeCheckout(api_key=os.environ["STRIPE_API_KEY"], webhook_url="")
     try:
-        event = await checkout.handle_webhook(body, signature)
-    except Exception as exc:
+        event = payments_stripe.parse_webhook(body, request.headers.get("Stripe-Signature"))
+    except payments_stripe.StripeNotConfigured:
+        logger.error("stripe webhook received but STRIPE_WEBHOOK_SECRET is not set")
+        raise HTTPException(status_code=503, detail="Webhook not configured")
+    except payments_stripe.WebhookVerificationError as exc:
         logger.warning("webhook verification failed: %s", exc)
         raise HTTPException(status_code=400, detail="Invalid webhook signature")
 
-    payload_hash = hashlib.sha256(body).hexdigest()
     try:
         await db.payment_events.insert_one({
-            "id": new_id("pev"), "provider": "stripe", "event_id": event.event_id,
-            "event_type": event.event_type, "payload_hash": payload_hash,
+            "id": new_id("pev"), "provider": "stripe", "event_id": event.id,
+            "event_type": event.type, "payload_hash": hashlib.sha256(body).hexdigest(),
             "received_at": iso(utcnow()), "processed_at": None,
             "processing_status": "received"})
-    except Exception:
-        logger.info("duplicate webhook event %s ignored", event.event_id)
+    except DuplicateKeyError:
+        logger.info("duplicate webhook event %s ignored", event.id)
         return {"status": "duplicate_ignored"}
 
-    if event.payment_status == "paid" and event.session_id:
-        await _mark_paid(event.session_id, "paid")
-    elif event.event_type in ("checkout.session.expired",
-                              "checkout.session.async_payment_failed"):
-        txn = await db.payment_transactions.find_one({"session_id": event.session_id},
-                                                     {"_id": 0})
-        if txn:
+    session = event.session
+    if event.refund and event.type in REFUND_EVENTS:
+        await refunds.apply_stripe_refund_update(event.refund)
+    elif session and event.type in PAID_EVENTS and session.payment_status == "paid":
+        await _mark_paid(session)
+    elif session and event.type in FAILED_EVENTS:
+        txn = await db.payment_transactions.find_one({"session_id": session.id}, {"_id": 0})
+        if txn and txn.get("payment_status") != "paid":
             await db.payment_transactions.update_one(
-                {"session_id": event.session_id},
+                {"session_id": session.id},
                 {"$set": {"status": "failed", "payment_status": "failed",
                           "updated_at": iso(utcnow())}})
             order = await db.orders.find_one({"id": txn["order_id"]}, {"_id": 0})
             if order and order["status"] in ("PENDING", "PAYMENT_PENDING"):
-                await transition_order(order, "FAILED", note="Stripe payment failed")
+                await transition_order(order, "FAILED", note=f"Stripe: {event.type}")
 
     await db.payment_events.update_one(
-        {"provider": "stripe", "event_id": event.event_id},
+        {"provider": "stripe", "event_id": event.id},
         {"$set": {"processed_at": iso(utcnow()), "processing_status": "processed"}})
     return {"status": "ok"}

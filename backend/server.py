@@ -13,7 +13,8 @@ from fastapi import FastAPI, APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from core import (db, ensure_indexes, release_expired_reservations, iso, utcnow)
+from core import (db, ensure_indexes, release_expired_reservations, iso, utcnow,
+                  parse_cors_origins)
 import routes_auth
 import routes_shop
 import routes_checkout
@@ -65,10 +66,11 @@ api.include_router(routes_checkout.router)
 api.include_router(routes_admin.router)
 app.include_router(api)
 
+CORS_ORIGINS, CORS_CREDENTIALS = parse_cors_origins(os.environ.get("CORS_ORIGINS"))
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_credentials=CORS_CREDENTIALS,
+    allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Cart-Token"],

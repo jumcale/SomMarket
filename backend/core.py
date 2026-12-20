@@ -1,6 +1,7 @@
 """Shared infrastructure: db, money, auth, RBAC, audit, order state machine."""
 import os
 import uuid
+import hashlib
 import jwt
 import bcrypt
 import logging
@@ -20,6 +21,36 @@ CURRENCY = os.environ.get("STORE_CURRENCY", "USD")
 
 ROLES = ["customer", "staff", "manager", "admin"]
 ROLE_RANK = {"customer": 0, "staff": 1, "manager": 2, "admin": 3}
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_cors_origins(raw: Optional[str]) -> tuple:
+    """Return (origins, allow_credentials).
+
+    Browsers reject credentialed requests to a wildcard origin, and Starlette
+    works around that by echoing back whatever Origin was sent - which would let
+    any website make authenticated calls with the user's cookies. A wildcard
+    therefore disables credentials instead of silently allowing every site.
+    """
+    origins = [o.strip().rstrip("/") for o in (raw or "").split(",") if o.strip()]
+    if not origins:
+        origins = ["http://localhost:3000"]
+    if "*" in origins:
+        logger.warning("CORS_ORIGINS contains '*': credentials (auth cookies) are disabled. "
+                       "List explicit origins in production.")
+        return ["*"], False
+    return origins, True
+
+
+def hash_token(token: str) -> str:
+    """One-way hash for single-use secrets stored in the DB (reset tokens)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def new_id(prefix: str) -> str:
@@ -186,7 +217,7 @@ TRANSITIONS = {
     "PAYMENT_PENDING": ["PAID", "CANCELLED", "FAILED"],
     "PAID": ["PROCESSING", "REFUND_PENDING", "CANCELLED"],
     "PROCESSING": ["PACKED", "CANCELLED", "REFUND_PENDING"],
-    "PACKED": ["SHIPPED", "CANCELLED"],
+    "PACKED": ["SHIPPED", "CANCELLED", "REFUND_PENDING"],
     "SHIPPED": ["OUT_FOR_DELIVERY", "DELIVERED", "REFUND_PENDING"],
     "OUT_FOR_DELIVERY": ["DELIVERED", "REFUND_PENDING"],
     "DELIVERED": ["REFUND_PENDING"],

@@ -104,12 +104,15 @@ def cost_breakdown(landed_cents: int, price_cents: int, category: str,
 
 
 def _round_to_psychological(cents: int) -> int:
-    """Round up to the nearest .99 / .95 retail price point."""
+    """Smallest .99 (under $50) or $X4.95/$X9.95 price point that is >= cents.
+
+    Never rounds down: a price below the baseline would erode the target margin.
+    """
     if cents <= 0:
         return 99
     if cents < 5000:
-        return ((cents + 99) // 100) * 100 - 1
-    return ((cents + 499) // 500) * 500 - 5
+        return ((cents + 100) // 100) * 100 - 1
+    return ((cents + 504) // 500) * 500 - 5
 
 
 def calculate_recommended_price(
@@ -204,25 +207,31 @@ def decision(score: float, risk: float) -> str:
     return "REJECT"
 
 
+def _signal(signals: dict, key: str, default: float) -> float:
+    """A signal of 0 is real evidence (e.g. no demand); only None means unknown."""
+    value = signals.get(key)
+    return default if value is None else float(value)
+
+
 def opportunity_score(signals: dict, contribution_margin_pct: float,
                       weight_g: int) -> dict:
     """signals: 0-10 scores. Missing signals are marked insufficient evidence."""
     missing = [k for k in ("demand", "competition", "repeat", "local_gap", "trend")
                if signals.get(k) is None]
     parts = {
-        "demand": float(signals.get("demand") or 5),
+        "demand": _signal(signals, "demand", 5),
         "margin": margin_score(contribution_margin_pct),
-        "competition": float(signals.get("competition") or 5),
-        "repeat": float(signals.get("repeat") or 5),
+        "competition": _signal(signals, "competition", 5),
+        "repeat": _signal(signals, "repeat", 5),
         "shipping": shipping_score_from_weight(weight_g),
-        "local_gap": float(signals.get("local_gap") or 5),
-        "trend": float(signals.get("trend") or 5),
+        "local_gap": _signal(signals, "local_gap", 5),
+        "trend": _signal(signals, "trend", 5),
     }
     positive = sum(parts[k] * w for k, w in SCORE_WEIGHTS.items())
     risks = {
-        "return_risk": float(signals.get("return_risk") or 3),
-        "counterfeit_risk": float(signals.get("counterfeit_risk") or 3),
-        "shipping_risk": float(signals.get("shipping_risk") or 3),
+        "return_risk": _signal(signals, "return_risk", 3),
+        "counterfeit_risk": _signal(signals, "counterfeit_risk", 3),
+        "shipping_risk": _signal(signals, "shipping_risk", 3),
     }
     risk_index = sum(risks[k] * w for k, w in RISK_WEIGHTS.items())
     raw = positive * 10 - risk_index * 3.2

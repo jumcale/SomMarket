@@ -16,6 +16,7 @@ from engine import (landed_cost, calculate_recommended_price, opportunity_score,
 from routes_shop import build_rankings
 from routes_checkout import confirm_order_payment
 from seed_data import slugify
+import refunds
 
 logger = logging.getLogger("somtech.admin")
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -28,7 +29,7 @@ async def dashboard(staff: dict = Depends(require_staff)):
     paid = [o for o in orders if o.get("payment_status") == "paid"
             or o["status"] in ("PAID", "PROCESSING", "PACKED", "SHIPPED",
                                "OUT_FOR_DELIVERY", "DELIVERED")]
-    revenue = sum(o["total_cents"] for o in paid)
+    revenue = sum(o["total_cents"] - o.get("refund_settled_cents", 0) for o in paid)
     cogs = sum(o.get("internal_economics", {}).get("landed_cost_cents", 0) for o in paid)
     shipping = sum(o["shipping_cents"] for o in paid)
     fees = sum(o["payment_fee_cents"] for o in paid)
@@ -66,7 +67,10 @@ async def dashboard(staff: dict = Depends(require_staff)):
         "inventory_value_cents": inventory_value,
         "failed_payments": len(failed),
         "refunds_count": len(refunded),
-        "refunds_cents": sum(o["total_cents"] for o in refunded),
+        # refund_settled_cents covers partial refunds; legacy REFUNDED orders lack it.
+        "refunds_cents": sum(o.get("refund_settled_cents",
+                                   o["total_cents"] if o["status"] == "REFUNDED" else 0)
+                             for o in orders),
         "low_stock": low_stock,
         "top_products": rankings["highest_profit"][:6] or rankings["potential_winners"][:6],
         "potential_winners": rankings["potential_winners"][:6],
@@ -516,44 +520,25 @@ async def verify_payment(order_number: str, body: VerifyPaymentBody,
 
 
 class RefundBody(BaseModel):
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(None, gt=0, description="USD; omit for the full balance")
     reason: str = Field(min_length=3, max_length=300)
-    restock: bool = True
+    restock: Optional[bool] = Field(
+        None, description="Return items to stock. Defaults to true for full refunds.")
 
 
 @router.post("/orders/{order_number}/refund")
 async def refund_order(order_number: str, body: RefundBody,
                        manager: dict = Depends(require_manager)):
-    order = await db.orders.find_one({"order_number": order_number}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    amount = int(round(body.amount * 100)) if body.amount else order["total_cents"]
-    if amount > order["total_cents"]:
-        raise HTTPException(status_code=400, detail="Refund exceeds order total")
-    if order["status"] not in ("PAID", "PROCESSING", "PACKED", "SHIPPED",
-                              "OUT_FOR_DELIVERY", "DELIVERED", "REFUND_PENDING"):
-        raise HTTPException(status_code=409,
-                            detail=f"Cannot refund an order in status {order['status']}")
-    if order["status"] != "REFUND_PENDING":
-        await transition_order(order, "REFUND_PENDING", manager, body.reason)
-    await db.refunds.insert_one({
-        "id": new_id("ref"), "order_id": order["id"], "order_number": order_number,
-        "amount_cents": amount, "reason": body.reason, "status": "processed",
-        "created_by": manager["email"], "created_at": iso(utcnow())})
-    if body.restock:
-        for item in order["items"]:
-            await db.products.update_one({"id": item["product_id"]}, {"$inc": {
-                "stock_quantity": item["quantity"],
-                "available_quantity": item["quantity"],
-                "units_sold": -item["quantity"],
-                "revenue_cents": -item["line_total_cents"]}})
-            await record_movement(item["product_id"], "RESTOCK_REFUND",
-                                  item["quantity"], order_number)
-    await db.orders.update_one({"id": order["id"]}, {"$set": {
-        "payment_status": "refunded", "refunded_cents": amount}})
-    await transition_order(order, "REFUNDED", manager, body.reason)
-    await audit(manager, "order.refund", "order", order["id"], {"amount_cents": amount})
-    return await db.orders.find_one({"id": order["id"]}, {"_id": 0})
+    """Card orders are refunded through Stripe; other methods are recorded as paid out
+    by staff. Supports partial refunds up to the remaining balance."""
+    return await refunds.refund_order(order_number, body.amount, body.reason,
+                                      body.restock, manager)
+
+
+@router.get("/orders/{order_number}/refunds")
+async def list_refunds(order_number: str, staff: dict = Depends(require_staff)):
+    return {"items": await db.refunds.find({"order_number": order_number}, {"_id": 0})
+            .sort([("created_at", 1)]).to_list(100)}
 
 
 # ------------------------------------------------------------------ product research
