@@ -11,7 +11,7 @@ from pydantic import BaseModel, EmailStr, Field
 from core import (db, NO_ID, new_id, iso, utcnow, parse_dt, hash_password,
                   verify_password, create_access_token, create_refresh_token,
                   set_auth_cookies, clear_auth_cookies, current_user, optional_user,
-                  COOKIE, audit, require_admin)
+                  COOKIE, audit, require_admin, env_flag, hash_token)
 import jwt
 from core import get_jwt_secret, JWT_ALG
 
@@ -179,23 +179,35 @@ async def forgot_password(body: ForgotBody):
     user = await db.users.find_one({"email": body.email.lower()}, NO_ID)
     if user:
         token = secrets.token_urlsafe(32)
+        # Only the hash is stored, so a DB leak does not expose usable reset links.
         await db.password_reset_tokens.insert_one({
-            "id": new_id("prt"), "user_id": user["id"], "token": token, "used": False,
-            "expires_at": utcnow() + timedelta(hours=1), "created_at": iso(utcnow())})
-        logger.info("Password reset link: /reset-password?token=%s", token)
+            "id": new_id("prt"), "user_id": user["id"], "token_hash": hash_token(token),
+            "used": False, "expires_at": utcnow() + timedelta(hours=1),
+            "created_at": iso(utcnow())})
+        await db.notifications.insert_one({
+            "id": new_id("ntf"), "template": "password_reset", "to": user["email"],
+            "status": "queued", "created_at": iso(utcnow())})
+        # The raw token must never reach production logs: anyone with log access
+        # could take over the account. Local development can opt in until an
+        # email provider is wired to the "password_reset" notification.
+        if env_flag("DEV_LOG_RESET_LINKS"):
+            logger.warning("DEV ONLY reset link: /reset-password?token=%s", token)
+        else:
+            logger.info("Password reset requested for user %s", user["id"])
     return {"ok": True, "message": "If the account exists, a reset link has been sent."}
 
 
 @router.post("/reset-password")
 async def reset_password(body: ResetBody):
-    doc = await db.password_reset_tokens.find_one({"token": body.token}, NO_ID)
+    token_hash = hash_token(body.token)
+    doc = await db.password_reset_tokens.find_one({"token_hash": token_hash}, NO_ID)
     if not doc or doc.get("used"):
         raise HTTPException(status_code=400, detail="Invalid or used reset token")
     if parse_dt(doc["expires_at"]) < utcnow():
         raise HTTPException(status_code=400, detail="Reset token has expired")
     await db.users.update_one({"id": doc["user_id"]},
                              {"$set": {"password_hash": hash_password(body.password)}})
-    await db.password_reset_tokens.update_one({"token": body.token},
+    await db.password_reset_tokens.update_one({"token_hash": token_hash},
                                              {"$set": {"used": True}})
     return {"ok": True}
 
@@ -229,7 +241,10 @@ async def seed_admin():
         await db.users.update_one({"email": email},
                                  {"$set": {"password_hash": hash_password(password),
                                            "role": "admin"}})
-    # demo staff + customer accounts for testing RBAC
+    # Demo accounts have publicly known passwords: never create them unless
+    # explicitly enabled (local development / preview environments only).
+    if not env_flag("SEED_DEMO_USERS"):
+        return
     for demo_email, name, role, pw in [
         ("manager@somtech.so", "Store Manager", "manager", "Manager@12345"),
         ("staff@somtech.so", "Fulfilment Staff", "staff", "Staff@12345"),

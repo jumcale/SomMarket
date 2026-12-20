@@ -3,6 +3,7 @@ import os
 import logging
 import hashlib
 import json
+import secrets
 from abc import ABC, abstractmethod
 from datetime import timedelta
 from typing import Optional
@@ -162,9 +163,21 @@ class CheckoutBody(BaseModel):
     origin_url: str
 
 
+ORDER_NUMBER_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I ambiguity
+
+
 async def _order_number() -> str:
-    count = await db.orders.count_documents({})
-    return f"ST-{utcnow().strftime('%y%m')}-{count + 1001}"
+    """Random, non-sequential order number.
+
+    A count-based sequence raced under concurrent checkouts (duplicate key on the
+    unique index) and let anyone enumerate other customers' orders.
+    """
+    for _ in range(5):
+        suffix = "".join(secrets.choice(ORDER_NUMBER_ALPHABET) for _ in range(8))
+        number = f"ST-{utcnow().strftime('%y%m')}-{suffix}"
+        if not await db.orders.find_one({"order_number": number}, {"_id": 1}):
+            return number
+    raise HTTPException(status_code=503, detail="Could not allocate an order number")
 
 
 @router.post("/checkout")
@@ -299,17 +312,24 @@ async def create_checkout(body: CheckoutBody, request: Request, response: Respon
 
 class MobileMoneyBody(BaseModel):
     order_number: str
+    email: EmailStr
     transaction_reference: str = Field(min_length=4, max_length=60)
 
 
 @router.post("/payments/mobile-money/submit")
 async def submit_mobile_money(body: MobileMoneyBody):
-    order = await db.orders.find_one({"order_number": body.order_number.upper()},
-                                    {"_id": 0})
+    # The order number alone is not proof of ownership: require the checkout email
+    # too (same rule as /track-order) and give one answer for "missing" and "wrong email".
+    order = await db.orders.find_one({"order_number": body.order_number.strip().upper(),
+                                      "customer_email": body.email.lower()},
+                                     {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order["payment_method"] not in ("mobile_money", "bank_transfer"):
         raise HTTPException(status_code=400, detail="Order does not use manual payment")
+    if order.get("payment_status") == "paid" or order["status"] not in (
+            "PENDING", "PAYMENT_PENDING"):
+        raise HTTPException(status_code=409, detail="This order is no longer awaiting payment")
     await db.payments.update_one({"order_id": order["id"]}, {"$set": {
         "customer_reference": body.transaction_reference,
         "status": "awaiting_verification", "updated_at": iso(utcnow())}})
